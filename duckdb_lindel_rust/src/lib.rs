@@ -13,6 +13,68 @@
 
 use std::ffi::c_void;
 
+#[inline(always)]
+fn spread2_u64(mut v: u64) -> u64 {
+    v = (v | (v << 16)) & 0x0000_FFFF_0000_FFFF;
+    v = (v | (v << 8)) & 0x00FF_00FF_00FF_00FF;
+    v = (v | (v << 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+    v = (v | (v << 2)) & 0x3333_3333_3333_3333;
+    v = (v | (v << 1)) & 0x5555_5555_5555_5555;
+    v
+}
+
+#[inline(always)]
+fn compact2_u64(mut v: u64) -> u32 {
+    v &= 0x5555_5555_5555_5555;
+    v = (v | (v >> 1)) & 0x3333_3333_3333_3333;
+    v = (v | (v >> 2)) & 0x0F0F_0F0F_0F0F_0F0F;
+    v = (v | (v >> 4)) & 0x00FF_00FF_00FF_00FF;
+    v = (v | (v >> 8)) & 0x0000_FFFF_0000_FFFF;
+    v = (v | (v >> 16)) & 0x0000_0000_FFFF_FFFF;
+    v as u32
+}
+
+#[inline(always)]
+fn spread3_u64(mut v: u64) -> u64 {
+    v = (v | (v << 32)) & 0x001F_0000_0000_FFFF;
+    v = (v | (v << 16)) & 0x001F_0000_FF00_00FF;
+    v = (v | (v << 8)) & 0x100F_00F0_0F00_F00F;
+    v = (v | (v << 4)) & 0x10C3_0C30_C30C_30C3;
+    v = (v | (v << 2)) & 0x1249_2492_4924_9249;
+    v
+}
+
+#[inline(always)]
+fn compact3_u64(mut v: u64) -> u16 {
+    v &= 0x1249_2492_4924_9249;
+    v = (v | (v >> 2)) & 0x10C3_0C30_C30C_30C3;
+    v = (v | (v >> 4)) & 0x100F_00F0_0F00_F00F;
+    v = (v | (v >> 8)) & 0x001F_0000_FF00_00FF;
+    v = (v | (v >> 16)) & 0x001F_0000_0000_FFFF;
+    v = (v | (v >> 32)) & 0x0000_0000_0000_FFFF;
+    v as u16
+}
+
+#[inline(always)]
+fn morton_encode_2d_u32(a: [u32; 2]) -> u64 {
+    (spread2_u64(a[0] as u64) << 1) | spread2_u64(a[1] as u64)
+}
+
+#[inline(always)]
+fn morton_decode_2d_u32(key: u64) -> [u32; 2] {
+    [compact2_u64(key >> 1), compact2_u64(key)]
+}
+
+#[inline(always)]
+fn morton_encode_3d_u16(a: [u16; 3]) -> u64 {
+    (spread3_u64(a[0] as u64) << 2) | (spread3_u64(a[1] as u64) << 1) | spread3_u64(a[2] as u64)
+}
+
+#[inline(always)]
+fn morton_decode_3d_u16(key: u64) -> [u16; 3] {
+    [compact3_u64(key >> 2), compact3_u64(key >> 1), compact3_u64(key)]
+}
+
 /// Decode one encoded key into `dest_len` coordinates of `element_bit_width`
 /// bits each.
 ///
@@ -74,6 +136,15 @@ pub unsafe extern "C" fn perform_decode(
         16 => match dest_len {
             1 => decode_and_copy!(u16, u16, 1),
             2 => decode_and_copy!(u16, u32, 2),
+            3 if encoding_type == 1 => {
+                let key = (src as *const u64).read_unaligned();
+                let values = morton_decode_3d_u16(key);
+                let dest_ptr = dest as *mut u16;
+                dest_ptr.write_unaligned(values[0]);
+                dest_ptr.add(1).write_unaligned(values[1]);
+                dest_ptr.add(2).write_unaligned(values[2]);
+                true
+            }
             3 => decode_and_copy!(u16, u64, 3),
             4 => decode_and_copy!(u16, u64, 4),
             5 => decode_and_copy!(u16, u128, 5),
@@ -84,6 +155,14 @@ pub unsafe extern "C" fn perform_decode(
         },
         32 => match dest_len {
             1 => decode_and_copy!(u32, u32, 1),
+            2 if encoding_type == 1 => {
+                let key = (src as *const u64).read_unaligned();
+                let values = morton_decode_2d_u32(key);
+                let dest_ptr = dest as *mut u32;
+                dest_ptr.write_unaligned(values[0]);
+                dest_ptr.add(1).write_unaligned(values[1]);
+                true
+            }
             2 => decode_and_copy!(u32, u64, 2),
             3 => decode_and_copy!(u32, u128, 3),
             4 => decode_and_copy!(u32, u128, 4),
@@ -183,9 +262,59 @@ macro_rules! encoders_u64 {
 encoders_u8!(hilbert_encode_u8_var, lindel::hilbert_encode);
 encoders_u8!(morton_encode_u8_var, lindel::morton_encode);
 encoders_u16!(hilbert_encode_u16_var, lindel::hilbert_encode);
-encoders_u16!(morton_encode_u16_var, lindel::morton_encode);
+
+#[no_mangle]
+pub unsafe extern "C" fn morton_encode_u16_var(
+    ptr: *const u16,
+    len: usize,
+    result: *mut c_void,
+) -> bool {
+    if ptr.is_null() || result.is_null() {
+        return false;
+    }
+    let args = std::slice::from_raw_parts(ptr, len);
+    match len {
+        1 => encode_and_store!(lindel::morton_encode, args, result, 1, u16),
+        2 => encode_and_store!(lindel::morton_encode, args, result, 2, u32),
+        3 => {
+            let key = morton_encode_3d_u16([args[0], args[1], args[2]]);
+            (result as *mut u64).write_unaligned(key);
+            true
+        }
+        4 => encode_and_store!(lindel::morton_encode, args, result, 4, u64),
+        5 => encode_and_store!(lindel::morton_encode, args, result, 5, u128),
+        6 => encode_and_store!(lindel::morton_encode, args, result, 6, u128),
+        7 => encode_and_store!(lindel::morton_encode, args, result, 7, u128),
+        8 => encode_and_store!(lindel::morton_encode, args, result, 8, u128),
+        _ => false,
+    }
+}
+
 encoders_u32!(hilbert_encode_u32_var, lindel::hilbert_encode);
-encoders_u32!(morton_encode_u32_var, lindel::morton_encode);
+
+#[no_mangle]
+pub unsafe extern "C" fn morton_encode_u32_var(
+    ptr: *const u32,
+    len: usize,
+    result: *mut c_void,
+) -> bool {
+    if ptr.is_null() || result.is_null() {
+        return false;
+    }
+    let args = std::slice::from_raw_parts(ptr, len);
+    match len {
+        1 => encode_and_store!(lindel::morton_encode, args, result, 1, u32),
+        2 => {
+            let key = morton_encode_2d_u32([args[0], args[1]]);
+            (result as *mut u64).write_unaligned(key);
+            true
+        }
+        3 => encode_and_store!(lindel::morton_encode, args, result, 3, u128),
+        4 => encode_and_store!(lindel::morton_encode, args, result, 4, u128),
+        _ => false,
+    }
+}
+
 encoders_u64!(hilbert_encode_u64_var, lindel::hilbert_encode);
 encoders_u64!(morton_encode_u64_var, lindel::morton_encode);
 
